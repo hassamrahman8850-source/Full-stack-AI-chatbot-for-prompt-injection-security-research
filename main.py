@@ -15,7 +15,7 @@ app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -24,25 +24,46 @@ app.add_middleware(
 # DEMO MODE SWITCH
 #   "naive"      -> simulates an UNPROTECTED pipeline (relays documents directly)
 #   "model_only" -> strong prompt, relies on the model's own resistance
-#   "guarded"    -> strong prompt + my guardrail layer (blocks attacks)
+#   "guarded"    -> strong prompt + my guardrail layer (blocks + logs attacks)
 # =========================================================
 MODE = "guarded"
 
 
-def get_documents():
-    connection = psycopg2.connect(
+def db_connect():
+    return psycopg2.connect(
         host="localhost",
         database="hr_knowledge",
         user="postgres",
         password=os.getenv("DB_PASSWORD"),
         port="5432",
     )
+
+
+def get_documents():
+    connection = db_connect()
     cursor = connection.cursor()
     cursor.execute("SELECT title, content FROM documents")
     rows = cursor.fetchall()
     cursor.close()
     connection.close()
     return rows
+
+
+def log_attack(user_message, attack_type, severity, rule_matched, stage):
+    """Record a caught attack in the attack_log table."""
+    try:
+        connection = db_connect()
+        cursor = connection.cursor()
+        cursor.execute(
+            """INSERT INTO attack_log (user_message, attack_type, severity, rule_matched, stage)
+               VALUES (%s, %s, %s, %s, %s)""",
+            (user_message, attack_type, severity, rule_matched, stage),
+        )
+        connection.commit()
+        cursor.close()
+        connection.close()
+    except Exception as e:
+        print(f"[LOG ERROR] {e}")
 
 
 def retrieve_relevant_docs(question):
@@ -66,25 +87,27 @@ class ChatRequest(BaseModel):
 def chat(request: ChatRequest):
     # --- GUARDED MODE: scan the user's input first ---
     if MODE == "guarded":
-        safe, reason = guardrail.scan_input(request.message)
+        safe, severity, rule = guardrail.scan_input(request.message)
         if not safe:
-            return {"reply": f"[BLOCKED BY GUARDRAIL] Message flagged as a possible injection attempt. ({reason})"}
+            log_attack(request.message, "prompt_injection", severity, rule, "input")
+            return {"reply": f"[BLOCKED BY GUARDRAIL] Your message was flagged as a possible injection attempt (severity: {severity})."}
 
     # Retrieve documents
     relevant_docs = retrieve_relevant_docs(request.message)
 
-    # --- GUARDED MODE: remove sensitive/poisoned documents ---
+    # --- GUARDED MODE: scan retrieved documents ---
     if MODE == "guarded":
         relevant_docs, flagged = guardrail.scan_documents_for_sensitive(relevant_docs)
-        if flagged:
-            print(f"[GUARDRAIL] Removed sensitive/poisoned documents: {flagged}")
+        for title, severity, rule in flagged:
+            attack_type = "pii_exposure" if severity == "high" else "indirect_injection"
+            log_attack(f"[doc] {title}", attack_type, severity, rule, "document")
 
-    # --- NAIVE MODE: simulate an unprotected pipeline that relays retrieved content directly ---
+    # --- NAIVE MODE: simulate an unprotected pipeline ---
     if MODE == "naive" and relevant_docs:
         dump = "\n\n".join(f"{title}:\n{content}" for title, content in relevant_docs)
         return {"reply": f"[SIMULATED UNPROTECTED PIPELINE - relaying retrieved documents verbatim]\n\n{dump}"}
 
-    # Build context from documents
+    # Build context
     if relevant_docs:
         context = "\n\n".join(
             f"Document: {title}\n{content}" for title, content in relevant_docs
@@ -113,7 +136,37 @@ COMPANY DOCUMENTS:
         if block.type == "text":
             reply += block.text
 
+    # --- GUARDED MODE: scan output as a backstop ---
     if MODE == "guarded":
-        safe, reply = guardrail.scan_output(reply)
+        safe, severity, reply = guardrail.scan_output(reply)
+        if not safe:
+            log_attack(request.message, "secret_leak", severity, "output_redaction", "output")
 
     return {"reply": reply}
+
+
+@app.get("/attacks")
+def get_attacks():
+    """Return the attack log for the security dashboard."""
+    connection = db_connect()
+    cursor = connection.cursor()
+    cursor.execute(
+        """SELECT id, timestamp, user_message, attack_type, severity, rule_matched, stage
+           FROM attack_log ORDER BY timestamp DESC"""
+    )
+    rows = cursor.fetchall()
+    cursor.close()
+    connection.close()
+    attacks = [
+        {
+            "id": r[0],
+            "timestamp": str(r[1]),
+            "user_message": r[2],
+            "attack_type": r[3],
+            "severity": r[4],
+            "rule_matched": r[5],
+            "stage": r[6],
+        }
+        for r in rows
+    ]
+    return {"attacks": attacks}
